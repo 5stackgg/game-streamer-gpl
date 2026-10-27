@@ -54,6 +54,7 @@
 
 #include "capture.h"
 #include "flow-diag.h"
+#include "eos-drain.h"
 
 static const char SOCK_NAME[] = "/com/obsproject/vkcapture";
 
@@ -219,11 +220,7 @@ struct state {
     gint64      armed_us;         // g_get_monotonic_time() when we armed
     int         start_timeout_ms; // open the gate anyway after this (0 = never)
 
-    // SIGINT drain (see eos_backstop): when EOS was sent, and when the frames still
-    // queued in appsrc last went down.
-    gint64      eos_sent_us;
-    gint64      eos_moved_us;
-    guint64     eos_queued;
+    EosDrain    eos;              // SIGINT drain, see eos-drain.h
 };
 
 static struct state st = { .listen_fd = -1, .client_fd = -1, .present_efd = -1 };
@@ -1121,31 +1118,18 @@ static gpointer send_eos_to_other_sources(gpointer pipeline)
     return NULL;
 }
 
-// Backstop in case EOS never reaches the bus (the EOS bus handler quits too). EOS
-// queues behind the frames appsrc still holds, and a software encode that can't keep
-// the rate (x264 on the few capture cores) builds seconds of them: a flat 5s quit
-// threw the whole segment away, since qtmux faststart writes nothing before EOS.
-// So wait while that backlog goes down, and quit once it has been stuck for
-// EOS_STALL_MS, or at EOS_MAX_MS: with the teardown's alarm(5) on top, that stays
-// inside the 15s stop_clip_capture gives us before kill -9.
-#define EOS_STALL_MS 5000
-#define EOS_MAX_MS   9500
+// Backstop in case EOS never reaches the bus (the EOS bus handler quits too).
 static gboolean eos_backstop(gpointer user)
 {
     (void)user;
     const gint64 now = g_get_monotonic_time();
     guint64 queued = 0;
     g_object_get(st.appsrc, "current-level-buffers", &queued, NULL);
-    if (queued < st.eos_queued) {
-        st.eos_queued = queued;
-        st.eos_moved_us = now;
-    }
-    if (now - st.eos_moved_us < EOS_STALL_MS * G_TIME_SPAN_MILLISECOND &&
-        now - st.eos_sent_us < EOS_MAX_MS * G_TIME_SPAN_MILLISECOND)
+    if (eos_drain_waiting(&st.eos, now, queued))
         return G_SOURCE_CONTINUE;
     log_msg("WARN: no EOS %" G_GINT64_FORMAT "ms after the stop signal (%" G_GUINT64_FORMAT
             " frames still queued), quitting: the mp4 is not finalized",
-            (now - st.eos_sent_us) / G_TIME_SPAN_MILLISECOND, queued);
+            (now - st.eos.sent_us) / G_TIME_SPAN_MILLISECOND, queued);
     g_main_loop_quit(st.loop);
     return G_SOURCE_REMOVE;
 }
@@ -1160,15 +1144,16 @@ static gboolean on_sigint(gpointer user)
     // instead of timing out on every present until it notices the disconnect.
     if (st.ack_fd >= 0) { close(st.ack_fd); st.ack_fd = -1; st.handoff = false; }
     if (st.pipeline && st.playing) {
-        if (st.eos_sent_us) return G_SOURCE_REMOVE;   // SIGINT and SIGTERM: EOS once
+        if (st.eos.sent_us) return G_SOURCE_REMOVE;   // SIGINT and SIGTERM: EOS once
         // EOS the WHOLE pipeline (same as `gst-launch -e`) so BOTH the video appsrc
         // and the audio pulsesrc branch drain into qtmux and the moov atom is
         // written — EOS-ing only appsrc would leave audio open and truncate the mp4.
-        st.eos_sent_us = st.eos_moved_us = g_get_monotonic_time();
-        g_object_get(st.appsrc, "current-level-buffers", &st.eos_queued, NULL);
-        if (st.eos_queued > 30)
+        guint64 queued = 0;
+        g_object_get(st.appsrc, "current-level-buffers", &queued, NULL);
+        eos_drain_start(&st.eos, g_get_monotonic_time(), queued);
+        if (queued > 30)
             log_msg("EOS queued behind %" G_GUINT64_FORMAT " frames (the encode fell behind)",
-                    st.eos_queued);
+                    queued);
         gst_app_src_end_of_stream(st.appsrc);   // queued behind the frames; never blocks
         g_thread_unref(g_thread_new("vkcap-eos", send_eos_to_other_sources, gst_object_ref(st.pipeline)));
         g_timeout_add(250, eos_backstop, NULL);
@@ -1183,9 +1168,9 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer user)
     (void)bus; (void)user;
     switch (GST_MESSAGE_TYPE(m)) {
     case GST_MESSAGE_EOS:
-        if (st.eos_sent_us && g_get_monotonic_time() - st.eos_sent_us > G_TIME_SPAN_SECOND)
+        if (st.eos.sent_us && g_get_monotonic_time() - st.eos.sent_us > G_TIME_SPAN_SECOND)
             log_msg("pipeline EOS %" G_GINT64_FORMAT "ms after the stop signal",
-                    (g_get_monotonic_time() - st.eos_sent_us) / G_TIME_SPAN_MILLISECOND);
+                    (g_get_monotonic_time() - st.eos.sent_us) / G_TIME_SPAN_MILLISECOND);
         else
             log_msg("pipeline EOS");
         g_main_loop_quit(st.loop);
