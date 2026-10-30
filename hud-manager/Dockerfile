@@ -9,19 +9,9 @@
 # `COPY --from=ghcr.io/5stackgg/hud-manager:...` so the HUD versions
 # independently of the streamer.
 #
-# Build:
-#   docker build -t ghcr.io/5stackgg/hud-manager:v5.2.26 \
-#     --build-arg HUD_REPO=JohnTimmermann/JTs-Hud-Manager \
-#     --build-arg HUD_REF=v5.2.26 \
-#     hud-manager/
-#
-# Publish:
-#   docker push ghcr.io/5stackgg/hud-manager:v5.2.26
-#   docker tag  ghcr.io/5stackgg/hud-manager:v5.2.26 ghcr.io/5stackgg/hud-manager:latest
-#   docker push ghcr.io/5stackgg/hud-manager:latest
-#
-# Then rebuild game-streamer with:
-#   docker build --build-arg HUD_IMAGE=ghcr.io/5stackgg/hud-manager:v5.2.26 .
+# The Build workflow publishes it from main only, tagged latest, the HUD tag and
+# the game-streamer commit, and builds that commit's streamer image on it,
+# because game-streamer-gpl publishes the GPL source of main and nothing else.
 # =============================================================================
 
 # ---- Stage 1: build the Electron app ----------------------------------------
@@ -30,6 +20,7 @@ FROM node:24.22.1-bookworm AS builder
 ARG DEBIAN_FRONTEND=noninteractive
 ARG HUD_REPO=JohnTimmermann/JTs-Hud-Manager
 ARG HUD_REF=v5.2.26
+ARG HUD_COMMIT=01e8c0276fc8628fd108976687264807c0ea1ade
 
 # sqlite3 is a node-gyp native build → needs python3 + a C++ toolchain.
 # git fetches the source at the requested ref without baking a tarball
@@ -41,8 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 RUN git clone --depth 1 --branch "$HUD_REF" \
       "https://github.com/${HUD_REPO}.git" . \
-      || (git clone "https://github.com/${HUD_REPO}.git" . \
-          && git checkout "$HUD_REF")
+    && test "$(git rev-parse HEAD)" = "$HUD_COMMIT"
 
 # Patch (additive only): expose the spectator HUD overlay creation as an
 # exported function, auto-open the bundled `default` HUD on app-ready
