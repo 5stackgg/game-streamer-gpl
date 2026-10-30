@@ -4,9 +4,9 @@
 #
 # Upstream JohnTimmermann/JTs-Hud-Manager only publishes Windows/AppImage
 # artifacts. We build the Linux x64 `linux-unpacked` electron-builder output
-# ourselves here and publish the result as ghcr.io/5stackgg/hud-manager:<tag>.
+# ourselves here and publish the result as ghcr.io/5stackgg/game-streamer-hud:<tag>.
 # game-streamer's Dockerfile pulls from this image via
-# `COPY --from=ghcr.io/5stackgg/hud-manager:...` so the HUD versions
+# `COPY --from=ghcr.io/5stackgg/game-streamer-hud:...` so the HUD versions
 # independently of the streamer.
 #
 # The Build workflow publishes it from main only, tagged latest, the HUD tag and
