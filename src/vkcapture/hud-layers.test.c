@@ -345,6 +345,20 @@ static void a_process_start_is_read_from_proc(void)
     CHECK(hud_layers_started(-1) == 0);
 }
 
+/* The blend walks a layer by the frame's size: of a smaller one it would read what is behind it. */
+static void a_layer_of_another_size_is_never_held(HudLayers *L, Producer *p)
+{
+    const uint32_t others[][2] = { { 640, 192 }, { 160, 192 }, { 320, 384 }, { 320, 96 }, { 640, 384 }, { 160, 96 }, { 352, 192 }, { 320, 224 },
+                                  { 640, 96 }, { 160, 384 }, { 319, 192 }, { 320, 191 } };
+    HudLayerFrame held[HUD_SURFACE_LAYERS];
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        CHECK(hud_layers_hold(L, others[i][0], others[i][1], hud_layers_now_ns(), held) == 0);
+        CHECK(hdr(p)->lanes[0] == HUD_SURFACE_LANE_FREE);
+    }
+    CHECK(hud_layers_hold(L, 320, 192, hud_layers_now_ns(), held) == 1);
+    hud_layers_release(L);
+}
+
 int main(void)
 {
     char dir[] = "/tmp/hud-layers-test.XXXXXX";
@@ -376,6 +390,8 @@ int main(void)
     CHECK(hud_surface_tile_covered(held[0].coverage, 10, 3, 0));
     hud_layers_release(&L);
     CHECK(hdr(&hud)->lanes[0] == HUD_SURFACE_LANE_FREE);
+
+    a_layer_of_another_size_is_never_held(&L, &hud);
 
     L.hidden = true;
     CHECK(hud_layers_hold(&L, 320, 192, hud_layers_now_ns(), held) == 0);

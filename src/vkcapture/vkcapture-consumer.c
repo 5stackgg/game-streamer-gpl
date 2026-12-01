@@ -1017,7 +1017,8 @@ static bool stamp_and_push(GstBuffer *out, guint64 steps, bool keep, bool fill)
         // stays one step per present (videorate fills the gap with a repeat).
         GstClockTime rt = running_time_now();
         if (st.pts_frames == 0) { st.pts_base = rt; st.pts_first_rt = rt; }
-        if (steps < 1) steps = 1;
+        // With the idle fill the first stamp is where the count starts, whatever came before it.
+        if (steps < 1 || (st.idle_fill && st.pts_frames == 0)) { steps = 1; }
         st.pts_frames += steps;
         st.pts_last_rt = rt;
         GstClockTime pts = st.pts_base + gst_util_uint64_scale(st.pts_frames - 1, GST_SECOND, st.fps);
@@ -1180,6 +1181,7 @@ static void follow_layer_process(int fd)
     struct ucred peer = { 0 };
     socklen_t len = sizeof(peer);
     const bool ended = st.layer_pidfd >= 0 && cs2_exited();
+    const bool repeats_ended = st.layer_exited;
     if (st.layer_pidfd >= 0) {
         close(st.layer_pidfd);
         st.layer_pidfd = -1;
@@ -1188,12 +1190,13 @@ static void follow_layer_process(int fd)
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.pid <= 0) {
         peer.pid = 0;
     }
-    if (ended || peer.pid == 0 || peer.pid != st.layer_pid) {
+    const bool another = ended || peer.pid == 0 || peer.pid != st.layer_pid;
+    if (another || repeats_ended) {
         idle_fill_restart(&st.idle);
-        if (st.last_buf) {
-            log_msg("another cs2 connected: the last one's frame is not repeated");
-            forget_held_frame();
-        }
+    }
+    if (another && st.last_buf) {
+        log_msg("another cs2 connected: the last one's frame is not repeated");
+        forget_held_frame();
     }
     st.layer_pid = peer.pid;
     if (peer.pid > 0) {

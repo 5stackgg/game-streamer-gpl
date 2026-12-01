@@ -783,54 +783,165 @@ def a_new_cs2_never_resumes_the_old_ones_frame():
             fail("the new cs2's own silence was not repeated")
 
 
-def paced(frames, poke_first=False):
-    def script(layer):
-        if poke_first:
-            os.write(layer.efd, struct.pack("<Q", 1))
-            time.sleep(0.2)
-        layer.texture(SMALL, frames[0])
-        layer.restart_grid()
-        for fid in frames:
-            layer.paced_present(fid)
-    return script
+def presents(layer, fids):
+    layer.restart_grid()
+    for fid in fids:
+        layer.paced_present(fid)
 
 
-# A swapchain of a new process starts its grid again: its first poke counts one slot however
-# long there was no cs2, and with the old one gone in mid-frame no fill had claimed any.
-def a_new_cs2_is_stamped_on_the_clock(poke_first=False):
+def poke(layer):
+    os.write(layer.efd, struct.pack("<Q", 1))
+
+
+# A script marks where its first frames, the clock's reference, are over, and where the frames
+# begin that may not be behind. Without a reference the clock is when the first cs2 ended.
+def stamped_on_the_clock(name, *scripts, reference=True, lead=1, behind=2, frames=80, another=False, put_back=False):
     with tempfile.TemporaryDirectory() as tmp:
         proc, out, log = start(tmp, {"VKCAP_FPS": "60", "VKCAP_HUD_SURFACES": os.path.join(tmp, "surface.sock"), "VKCAP_IDLE_FILL": "1",
                                      "VKCAP_FRAME_PTS": "1", "VKCAP_PACE_FPS": "60", "VKCAP_PACE_SKIP": "1"},
                                sink="gdppay ! filesink location={out} sync=false buffer-mode=2")
         stamps = Stamps(out)
-
-        def follow(cs2, warming):
+        told, tell = os.pipe()
+        os.set_blocking(told, False)
+        marks, ends, seen, counted = [], [], [], 0
+        for n, script in enumerate(scripts):
+            if n > 0:
+                time.sleep(1.5)
+            cs2 = Cs2(lambda layer: script(layer, lambda: os.write(tell, b".")), paced=True, fps=60)
             while os.waitpid(cs2.pid, os.WNOHANG) == (0, 0):
-                time.sleep(0.005)
-                stamps.look(warming)
-
-        follow(Cs2(paced(range(1, 91)), paced=True, fps=60), warming=True)
-        time.sleep(1.5)
-        stamps.look()
-        before, worst = stamps.count, 0
-        new = Cs2(paced(range(91, 181), poke_first), paced=True, fps=60)
-        while os.waitpid(new.pid, os.WNOHANG) == (0, 0):
-            time.sleep(0.005)
-            count = stamps.count
-            stamps.look()
-            if stamps.count > count:
-                worst = max(worst, time.monotonic() - (stamps.last - stamps.first) / 1e9 - stamps.behind)
+                time.sleep(0.004)
+                count = stamps.count
+                stamps.look()
+                if stamps.count > count:
+                    seen.append((time.monotonic(), time.monotonic() - stamps.last / 1e9))
+                try:
+                    marks += [time.monotonic()] * len(os.read(told, 16))
+                    counted = stamps.count
+                except BlockingIOError:
+                    pass
+            ends.append(time.monotonic())
         stop(proc, log)
+        stamps.look()
+        os.close(told)
+        os.close(tell)
         said = open(os.path.join(tmp, "consumer.log")).read()
-        print(f"  the new cs2's {stamps.count - before} frames were stamped at most {worst * 1000:.0f} ms behind the clock")
-        if "another cs2 connected" not in said or stamps.count - before < 80:
-            fail("the new cs2's frames did not come out")
-        if worst > 0.3 or "re-anchored" in said or "slewing back" in said:
-            fail(f"the new cs2's frames were stamped {worst * 1000:.0f} ms in the past")
+        after = [raw for at, raw in seen if marks and at >= marks[-1]]
+        if len(after) < 25 or stamps.count - counted < frames:
+            fail(f"{name}: only {stamps.count - counted} frames came out, seen in {len(after)} looks")
+        if another and "another cs2 connected" not in said:
+            fail(f"{name}: it was not taken for another cs2")
+        clock = min(raw for at, raw in seen if at < marks[0]) if reference else ends[0] - 0.05
+        ahead = max(clock - raw for at, raw in seen if at >= marks[0]) * 60
+        late = (sorted(after[:25])[12] - clock) * 60
+        print(f"  {name}: the stamps were at most {ahead:.1f} frames ahead of the clock, and {late:.1f} behind")
+        if ahead > lead + 0.6:
+            fail(f"{name}: the stamps ran {ahead:.1f} frames ahead of the clock")
+        if late > behind + 0.6:
+            fail(f"{name}: the stamps were {late:.1f} frames behind the clock")
+        moved = [line for line in said.splitlines() if "re-anchored" in line or "slewing back" in line]
+        if moved and not put_back:
+            fail(f"{name}: the stamps had to be put back on the clock: {moved}")
+
+
+# The poke ends the consumer's own timer, whose ticks would stamp frames ahead of the clock.
+def first_cs2(layer, mark):
+    poke(layer)
+    time.sleep(0.05)
+    layer.texture(SMALL, 1)
+    presents(layer, range(1, 91))
+    mark()
+
+
+def second_cs2(layer, mark):
+    layer.texture(SMALL, 91)
+    mark()
+    presents(layer, range(91, 181))
+
+
+# A swapchain of a new process starts its grid again: its first poke counts one slot however
+# long there was no cs2, and with the old one gone in mid-frame no fill had claimed any.
+def a_new_cs2_is_stamped_on_the_clock():
+    stamped_on_the_clock("a new cs2", first_cs2, second_cs2, another=True)
 
 
 def a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock():
-    a_new_cs2_is_stamped_on_the_clock(poke_first=True)
+    def second(layer, mark):
+        poke(layer)
+        time.sleep(0.2)
+        second_cs2(layer, mark)
+
+    stamped_on_the_clock("a new cs2 that pokes before its texture", first_cs2, second, another=True)
+
+
+# Its one counted present starts the pipeline and stamps nothing.
+def a_cs2_that_ends_before_its_first_stamp_leaves_no_lead():
+    def first(layer, mark):
+        poke(layer)
+        time.sleep(0.2)
+        layer.texture(SMALL, 1)
+        poke(layer)
+        time.sleep(0.05)
+
+    stamped_on_the_clock("a cs2 that ended before its first stamp, and a new one", first, second_cs2, reference=False, lead=6, behind=6)
+
+
+def without_the_idle_fill_the_first_stamp_counts_every_slot():
+    with tempfile.TemporaryDirectory() as tmp:
+        proc, out, log = start(tmp, {"VKCAP_FPS": "60", "VKCAP_FRAME_PTS": "1", "VKCAP_PACE_FPS": "60", "VKCAP_PACE_SKIP": "1"},
+                               sink="gdppay ! filesink location={out} sync=false buffer-mode=2")
+        layer = Layer(paced=True, fps=60)
+        poke(layer)
+        time.sleep(0.2)
+        layer.texture(SMALL, 1)
+        began = time.monotonic()
+        poke(layer)
+        time.sleep(0.1)
+        os.write(layer.efd, struct.pack("<Q", 30))
+        at = time.monotonic() - began
+        time.sleep(0.2)
+        stamps = Stamps(out)
+        stamps.look()
+        stop(proc, log)
+        ahead = (stamps.first / 1e9 - at) * 60
+        print(f"  thirty slots counted at the first stamp put it {ahead:.1f} frames ahead")
+        if not 20 < ahead < 40:
+            fail("without the idle fill the first stamp no longer counts as on main")
+
+
+def reconnecting(pokes_on, silent, poke_first=False):
+    def script(layer, mark):
+        first_cs2(layer, mark)
+        layer.sock.close()
+        for fid in range(91, 91 + pokes_on):
+            layer.paced_present(fid)
+        time.sleep(silent)
+        again = Layer(paced=True, fps=60)
+        if poke_first:
+            poke(again)
+            time.sleep(0.2)
+        second_cs2(again, mark)
+    return script
+
+
+def a_cs2_that_connects_again_is_stamped_on_the_clock():
+    stamped_on_the_clock("a cs2 that connects again", reconnecting(0, 1))
+    stamped_on_the_clock("a cs2 that pokes on, and connects again", reconnecting(30, 1))
+    stamped_on_the_clock("a cs2 that connects again and pokes before its texture", reconnecting(0, 1, poke_first=True))
+    stamped_on_the_clock("a cs2 that pokes on, connects again and pokes before its texture", reconnecting(30, 1, poke_first=True))
+
+
+# The consumer drops a layer it can't read, and the layer goes on presenting.
+def pokes_without_a_connection_are_stamped_on_the_clock():
+    def script(layer, mark):
+        first_cs2(layer, mark)
+        layer.sock.close()
+        mark()
+        for fid in range(91, 151):
+            layer.paced_present(fid)
+
+    stamped_on_the_clock("a cs2 that pokes on without its connection", script, frames=50)
+    # That poke counts a slot again, half of what the stamps may be off before they are put back.
+    stamped_on_the_clock("a cs2 that pokes on, connects again at once and pokes before its texture", reconnecting(30, 0, poke_first=True), put_back=True)
 
 
 def a_cs2_that_connects_again_keeps_its_frame():
@@ -973,7 +1084,7 @@ def inert_next_to_main():
 
 if __name__ == "__main__":
     MAIN = sys.argv[2] if len(sys.argv) > 2 else "-"
-    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
+    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_ends_before_its_first_stamp_leaves_no_lead, without_the_idle_fill_the_first_stamp_counts_every_slot, a_cs2_that_connects_again_is_stamped_on_the_clock, pokes_without_a_connection_are_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
     names = sys.argv[3:]
     if names:
         tests = [globals()[n] for n in names]
