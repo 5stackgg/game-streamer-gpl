@@ -529,6 +529,8 @@ class Stamps:
         self.count, self.longest, self.behind, self.lead = 0, 0.0, None, 0.0
 
     def look(self, warming=False):
+        if not os.path.exists(self.path):
+            return
         with open(self.path, "rb") as f:
             f.seek(self.pos)
             data = f.read()
@@ -554,7 +556,7 @@ class Stamps:
         self.lead = max(self.lead, self.behind - behind)
 
 
-def live(name, lead_frames, script, reanchors=None, filled=None):
+def live(name, lead_frames, script, reanchors=None, filled=None, stall=0.5):
     fps = 60
     with tempfile.TemporaryDirectory() as tmp:
         proc, out, log = start(tmp, {
@@ -606,7 +608,7 @@ def live(name, lead_frames, script, reanchors=None, filled=None):
         print(f"  {name}: {stamps.count} stamps, one for {covered * 100:.0f}% of the slots, lead {stamps.lead * fps:.1f} frames, longest step {stamps.longest * 1000:.0f} ms, put back on the clock {moved} times")
         if stamps.lead * fps > lead_frames + 0.6:
             fail(f"{name}: the stamps ran {stamps.lead * fps:.1f} frames ahead of the clock")
-        if stamps.longest > 0.5:
+        if stamps.longest > stall:
             fail(f"{name}: the stream stalled for {stamps.longest * 1000:.0f} ms")
         if reanchors is not None and moved > reanchors:
             fail(f"{name}: the stamps had to be put back on the clock {moved} times")
@@ -660,6 +662,27 @@ def silences_after_stamps_fell_behind(layer, proc, rest, present):
         rest(2)
 
 
+# The size changes and cs2 is silent before its next frame: there is nothing to repeat, so
+# no slot may be taken for filled, or the next frame's stamp falls behind by the silence.
+def a_silence_with_no_frame_to_repeat(layer, proc, rest, present):
+    for geom in (BIG, SMALL, BIG):
+        present(60)
+        layer.texture(geom, live.fid)
+        rest(1.5)
+        present(60)
+
+
+def pokes_that_land_before_the_fill(layer, proc, rest, present):
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        rest(0.085)
+        present()
+
+
+def a_poke_in_hand_is_not_filled_over():
+    live("a consumer slow to reach its fill", 2, pokes_that_land_before_the_fill)
+
+
 def live_traffic():
     live("steady 36-44 ms (25 fps)", 1, traffic(20, lambda r: r.uniform(0.036, 0.044)))
     live("60 fps with 2 hitches a second", 1, traffic(15, lambda r: r.uniform(0.034, 0.050) if r.random() < 2 / 60 else 0))
@@ -669,35 +692,166 @@ def live_traffic():
     live("swapchain rebuilt every 0.7 s", 2, swapchain_rebuilds, reanchors=4, filled=0.85)
     live("a consumer stalled 120 ms on a poke", 2, a_consumer_that_stalls_on_a_poke)
     live("silences after the stamps fell behind", 2, silences_after_stamps_fell_behind, filled=0.85)
+    live("a silence with no frame to repeat", 2, a_silence_with_no_frame_to_repeat, reanchors=1, stall=2.5)
+
+
+class Cs2:
+    """A capture layer in a process of its own, which ends with it."""
+
+    def __init__(self, script, **layer):
+        self.pid = os.fork()
+        if self.pid == 0:
+            try:
+                script(Layer(**layer))
+            finally:
+                os._exit(0)
+
+    def exited(self):
+        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+
+
+def nine_frames_then(silence):
+    def script(layer):
+        layer.texture(BIG, 0)
+        for fid in range(1, 10):
+            layer.present(fid)
+        time.sleep(silence)
+    return script
+
+
+def grows(out, seconds):
+    before = os.path.getsize(out)
+    time.sleep(seconds)
+    return os.path.getsize(out) != before
 
 
 def a_dead_cs2_is_not_hidden():
     with tempfile.TemporaryDirectory() as tmp:
         proc, out, log = start(tmp, {"VKCAP_HUD_SURFACES": os.path.join(tmp, "surface.sock"), "VKCAP_IDLE_FILL": "1"})
-        pid = os.fork()
-        if pid == 0:
-            try:
-                layer = Layer()
-                layer.texture(BIG, 0)
-                for fid in range(1, 10):
-                    layer.present(fid)
-                time.sleep(1)
-            finally:
-                os._exit(0)
-        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        cs2 = Cs2(nine_frames_then(1))
+        cs2.exited()
         time.sleep(0.5)
-        before = os.path.getsize(out)
-        time.sleep(1)
-        after = os.path.getsize(out)
-        os.waitpid(pid, 0)
+        still = grows(out, 1)
+        os.waitpid(cs2.pid, 0)
         stop(proc, log)
         seen = classify(out, {})
+        said = open(os.path.join(tmp, "consumer.log")).read()
         if len(states_of(seen, 9)) < 15:
             fail("a silent but living cs2 was not repeated")
-        if after != before:
+        if still:
             fail("cs2 exited and its last frame still goes out")
-        if "cs2 exited" not in open(os.path.join(tmp, "consumer.log")).read():
-            fail("nothing says cs2 exited")
+        if "no more repeats of its last frame" not in said:
+            fail("nothing says the repeats ended")
+        return said
+
+
+def a_dead_cs2_is_not_hidden_without_a_pidfd():
+    said = a_dead_cs2_is_not_hidden()
+    if "cannot watch cs2's process" not in said or "cs2's connection ended" not in said:
+        fail("this consumer could open a pidfd, so the test proved nothing")
+
+
+def a_new_cs2_never_resumes_the_old_ones_frame():
+    with tempfile.TemporaryDirectory() as tmp:
+        proc, out, log = start(tmp, {"VKCAP_HUD_SURFACES": os.path.join(tmp, "surface.sock"), "VKCAP_IDLE_FILL": "1"})
+        old = Cs2(nine_frames_then(0.5))
+        old.exited()
+        os.waitpid(old.pid, 0)
+        time.sleep(0.5)
+
+        def script(layer):
+            layer.texture(BIG, 50)
+            time.sleep(2)
+            for fid in range(51, 61):
+                layer.present(fid)
+            time.sleep(1)
+
+        new = Cs2(script)
+        time.sleep(0.8)
+        resumed = grows(out, 1)
+        new.exited()
+        os.waitpid(new.pid, 0)
+        stop(proc, log)
+        seen = [fid for fid, _, _ in classify(out, {})]
+        if resumed:
+            fail("a new cs2 connected and the old one's last frame went out again")
+        if not all(fid in seen for fid in range(51, 61)):
+            fail("the new cs2's frames did not come out")
+        if 9 in seen[seen.index(51):]:
+            fail("the old cs2's frame came out among the new one's")
+        if seen.count(60) < 10:
+            fail("the new cs2's own silence was not repeated")
+
+
+def paced(frames, poke_first=False):
+    def script(layer):
+        if poke_first:
+            os.write(layer.efd, struct.pack("<Q", 1))
+            time.sleep(0.2)
+        layer.texture(SMALL, frames[0])
+        layer.restart_grid()
+        for fid in frames:
+            layer.paced_present(fid)
+    return script
+
+
+# A swapchain of a new process starts its grid again: its first poke counts one slot however
+# long there was no cs2, and with the old one gone in mid-frame no fill had claimed any.
+def a_new_cs2_is_stamped_on_the_clock(poke_first=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        proc, out, log = start(tmp, {"VKCAP_FPS": "60", "VKCAP_HUD_SURFACES": os.path.join(tmp, "surface.sock"), "VKCAP_IDLE_FILL": "1",
+                                     "VKCAP_FRAME_PTS": "1", "VKCAP_PACE_FPS": "60", "VKCAP_PACE_SKIP": "1"},
+                               sink="gdppay ! filesink location={out} sync=false buffer-mode=2")
+        stamps = Stamps(out)
+
+        def follow(cs2, warming):
+            while os.waitpid(cs2.pid, os.WNOHANG) == (0, 0):
+                time.sleep(0.005)
+                stamps.look(warming)
+
+        follow(Cs2(paced(range(1, 91)), paced=True, fps=60), warming=True)
+        time.sleep(1.5)
+        stamps.look()
+        before, worst = stamps.count, 0
+        new = Cs2(paced(range(91, 181), poke_first), paced=True, fps=60)
+        while os.waitpid(new.pid, os.WNOHANG) == (0, 0):
+            time.sleep(0.005)
+            count = stamps.count
+            stamps.look()
+            if stamps.count > count:
+                worst = max(worst, time.monotonic() - (stamps.last - stamps.first) / 1e9 - stamps.behind)
+        stop(proc, log)
+        said = open(os.path.join(tmp, "consumer.log")).read()
+        print(f"  the new cs2's {stamps.count - before} frames were stamped at most {worst * 1000:.0f} ms behind the clock")
+        if "another cs2 connected" not in said or stamps.count - before < 80:
+            fail("the new cs2's frames did not come out")
+        if worst > 0.3 or "re-anchored" in said or "slewing back" in said:
+            fail(f"the new cs2's frames were stamped {worst * 1000:.0f} ms in the past")
+
+
+def a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock():
+    a_new_cs2_is_stamped_on_the_clock(poke_first=True)
+
+
+def a_cs2_that_connects_again_keeps_its_frame():
+    with tempfile.TemporaryDirectory() as tmp:
+        proc, out, log = start(tmp, {"VKCAP_HUD_SURFACES": os.path.join(tmp, "surface.sock"), "VKCAP_IDLE_FILL": "1"})
+
+        def script(layer):
+            nine_frames_then(0)(layer)
+            layer.sock.close()
+            time.sleep(2)
+            again = Layer()
+            again.texture(BIG, 50)
+            time.sleep(2)
+
+        cs2 = Cs2(script)
+        cs2.exited()
+        os.waitpid(cs2.pid, 0)
+        stop(proc, log)
+        repeats = len(states_of(classify(out, {}), 9))
+        if repeats < 4 * FPS * 0.85:
+            fail(f"a living cs2 connected again and its last frame went out {repeats} times in four seconds")
 
 
 def a_clip_gets_no_repeats():
@@ -819,7 +973,7 @@ def inert_next_to_main():
 
 if __name__ == "__main__":
     MAIN = sys.argv[2] if len(sys.argv) > 2 else "-"
-    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_clip_gets_no_repeats, live_traffic]
+    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
     names = sys.argv[3:]
     if names:
         tests = [globals()[n] for n in names]

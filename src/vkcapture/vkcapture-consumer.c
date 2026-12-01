@@ -245,6 +245,7 @@ struct state {
     guint       idle_src;
     guint64     idle_fills;
     int         layer_pidfd;
+    pid_t       layer_pid;
     bool        layer_exited;
     gint64      silent_logged_us;
     const char *snap_path;
@@ -1131,7 +1132,8 @@ static gboolean on_present_signal(gint fd, GIOCondition cond, gpointer user)
     if (st.ack_fd >= 0) {
         st.ack_pending += cnt;
     }
-    const guint64 steps = st.idle_fill ? idle_fill_present(&st.idle, t0, cnt) : cnt;
+    const bool stamps = st.have_frame || st.last_buf;
+    const guint64 steps = st.idle_fill && stamps ? idle_fill_present(&st.idle, t0, cnt) : cnt;
     const bool ok = push_one_frame(steps);
     const gint64 took = g_get_monotonic_time() - t0;
     st.dbg_wakeups++;
@@ -1160,22 +1162,61 @@ static bool cs2_exited(void)
     return st.layer_exited;
 }
 
+#ifndef PIDFD_OPEN
+#define PIDFD_OPEN(pid) ((int)syscall(SYS_pidfd_open, (pid), 0))
+#endif
+
+static void forget_held_frame(void)
+{
+    if (st.last_buf) {
+        gst_buffer_unref(st.last_buf);
+        st.last_buf = NULL;
+        hud_compose_forget(&st.hud_comp);
+    }
+}
+
 static void follow_layer_process(int fd)
 {
     struct ucred peer = { 0 };
     socklen_t len = sizeof(peer);
+    const bool ended = st.layer_pidfd >= 0 && cs2_exited();
     if (st.layer_pidfd >= 0) {
         close(st.layer_pidfd);
         st.layer_pidfd = -1;
     }
     st.layer_exited = false;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
-        st.layer_pidfd = (int)syscall(SYS_pidfd_open, peer.pid, 0);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.pid <= 0) {
+        peer.pid = 0;
+    }
+    if (ended || peer.pid == 0 || peer.pid != st.layer_pid) {
+        idle_fill_restart(&st.idle);
+        if (st.last_buf) {
+            log_msg("another cs2 connected: the last one's frame is not repeated");
+            forget_held_frame();
+        }
+    }
+    st.layer_pid = peer.pid;
+    if (peer.pid > 0) {
+        st.layer_pidfd = PIDFD_OPEN(peer.pid);
     }
     if (st.layer_pidfd < 0) {
-        log_msg("WARN: idle fill: cannot watch cs2's process: %s", strerror(errno));
+        log_msg("WARN: idle fill: cannot watch cs2's process (%s), repeats end with its connection", peer.pid > 0 ? strerror(errno) : "its pid is not known");
     }
 }
+
+// The layer keeps its connection over a swapchain rebuild (capture_stop only clears a
+// flag), so its end is cs2's when there is no pidfd to say so.
+static void layer_gone(void)
+{
+    if (st.idle_fill && st.layer_pidfd < 0 && !st.layer_exited) {
+        st.layer_exited = true;
+        log_msg("cs2's connection ended: no more repeats of its last frame");
+    }
+}
+
+#ifndef IDLE_FILL_TEST_HOOK
+#define IDLE_FILL_TEST_HOOK() ((void)0)
+#endif
 
 // Present-lock removed the tick timer: without this a cs2 loading a map stalls the stream.
 static gboolean on_idle_fill(gpointer user)
@@ -1184,8 +1225,9 @@ static gboolean on_idle_fill(gpointer user)
     if (!st.playing || !st.present_locked || st.eos.sent_us) {
         return G_SOURCE_CONTINUE;
     }
+    IDLE_FILL_TEST_HOOK();
     struct pollfd poke = { .fd = st.present_efd, .events = POLLIN };
-    if (poll(&poke, 1, 0) != 0 || cs2_exited()) {
+    if (!st.last_buf || poll(&poke, 1, 0) != 0 || cs2_exited()) {
         return G_SOURCE_CONTINUE;
     }
     const gint64 now_us = g_get_monotonic_time();
@@ -1195,9 +1237,6 @@ static gboolean on_idle_fill(gpointer user)
     }
     bool keep = false;
     GstBuffer *out = repeat_frame(&keep);
-    if (!out) {
-        return G_SOURCE_CONTINUE;
-    }
     st.idle_fills++;
     if (now_us - MAX(st.idle.present_us, st.silent_logged_us) >= 30 * G_TIME_SPAN_SECOND) {
         st.silent_logged_us = now_us;
@@ -1431,6 +1470,7 @@ static gboolean on_client_data(gint fd, GIOCondition cond, gpointer user)
     return G_SOURCE_CONTINUE;
 
 drop:
+    layer_gone();
     release_frame();
     if (st.client_src) { g_source_remove(st.client_src); st.client_src = 0; }
     if (st.client_fd >= 0) { close(st.client_fd); st.client_fd = -1; }

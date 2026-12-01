@@ -219,6 +219,16 @@ int main(void)
     CHECK(idle_fill_present(&f, t0 + SLOTS_US(6) + 1, 6) == 1);
     CHECK(idle_fill_present(&f, t0 + SLOTS_US(7), 1) == 1);
 
+    idle_fill_init(&f, FPS);
+    idle_fill_restart(&f);
+    CHECK(idle_fill_present(&f, t0, 1) == 1);
+    idle_fill_restart(&f);
+    CHECK(idle_fill_present(&f, t0 + SLOTS_US(300), 1) == 300);
+    CHECK(idle_fill_present(&f, t0 + SLOTS_US(300) + 1, 2) == 2);
+    CHECK(idle_fill_due(&f, t0 + SLOTS_US(310)) == 8);
+    idle_fill_restart(&f);
+    CHECK(idle_fill_present(&f, t0 + SLOTS_US(400), 1) == 91);
+
     const int64_t half_hour = 1800LL * 1000000;
     uint64_t filled = 0;
     idle_fill_init(&f, FPS);
