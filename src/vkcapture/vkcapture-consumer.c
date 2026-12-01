@@ -42,6 +42,8 @@
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <poll.h>
 #include <stdint.h>
 #include <immintrin.h>   // MOVNTDQA streaming loads for write-combined GPU memory
 #include <glib.h>
@@ -56,6 +58,10 @@
 #include "capture.h"
 #include "flow-diag.h"
 #include "eos-drain.h"
+#include "hud-surface.h"
+#include "hud-blend.h"
+#include "hud-layers.h"
+#include "idle-fill.h"
 
 static const char SOCK_NAME[] = "/com/obsproject/vkcapture";
 
@@ -225,9 +231,28 @@ struct state {
     int         start_timeout_ms; // open the gate anyway after this (0 = never)
 
     EosDrain    eos;              // SIGINT drain, see eos-drain.h
+
+    const char *hud_socket;
+    bool        hud_on;
+    bool        hud_format_warned;
+    HudLayers   hud;
+    HudCompose  hud_comp;
+    GstBufferPool *frame_pool;
+    gsize       frame_pool_size;
+    guint64     ack_pending;
+    bool        idle_fill;
+    IdleFill    idle;
+    guint       idle_src;
+    guint64     idle_fills;
+    int         layer_pidfd;
+    bool        layer_exited;
+    gint64      silent_logged_us;
+    const char *snap_path;
+    bool        snap_armed;
+    gint        snap_busy;
 };
 
-static struct state st = { .listen_fd = -1, .client_fd = -1, .present_efd = -1 };
+static struct state st = { .listen_fd = -1, .client_fd = -1, .present_efd = -1, .layer_pidfd = -1 };
 
 // ---- fourcc -> GStreamer format ------------------------------------------
 // DRM fourccs are little-endian byte order in memory; map to the matching gst
@@ -664,6 +689,223 @@ static bool cuda_copy_frame(GstBuffer *buf)
     return true;
 }
 
+static bool hud_mode(void)
+{
+    return st.hud_on || st.idle_fill;
+}
+
+static GstBuffer *frame_buffer(gsize size)
+{
+    if (!hud_mode()) {
+        return gst_buffer_new_allocate(NULL, size, NULL);
+    }
+    if (st.frame_pool && st.frame_pool_size != size) {
+        gst_buffer_pool_set_active(st.frame_pool, FALSE);
+        gst_object_unref(st.frame_pool);
+        st.frame_pool = NULL;
+    }
+    if (!st.frame_pool) {
+        GstBufferPool *pool = gst_buffer_pool_new();
+        GstStructure *cfg = gst_buffer_pool_get_config(pool);
+        gst_buffer_pool_config_set_params(cfg, NULL, (guint)size, 4, 0);
+        if (!gst_buffer_pool_set_config(pool, cfg) || !gst_buffer_pool_set_active(pool, TRUE)) {
+            gst_object_unref(pool);
+            return gst_buffer_new_allocate(NULL, size, NULL);
+        }
+        st.frame_pool = pool;
+        st.frame_pool_size = size;
+    }
+    GstBuffer *buf = NULL;
+    if (gst_buffer_pool_acquire_buffer(st.frame_pool, &buf, NULL) != GST_FLOW_OK) {
+        return gst_buffer_new_allocate(NULL, size, NULL);
+    }
+    return buf;
+}
+
+static void flush_frame_ack(void)
+{
+    if (st.ack_fd < 0 || st.ack_pending == 0) {
+        return;
+    }
+    st.ack_count += st.ack_pending;
+    st.ack_pending = 0;
+    ssize_t w = send(st.ack_fd, &st.ack_count, sizeof(st.ack_count), MSG_DONTWAIT | MSG_NOSIGNAL);
+    (void)w;
+}
+
+static bool hud_frame_blendable(void)
+{
+    const char *gfmt = fourcc_to_gst(st.fourcc);
+    if (gfmt && strcmp(gfmt, "BGRx") == 0) {
+        return true;
+    }
+    if (!st.hud_format_warned) {
+        st.hud_format_warned = true;
+        log_msg("WARN: hud layers: the frame is %s, not BGRx — not blending", gfmt ? gfmt : "unknown");
+    }
+    return false;
+}
+
+static void hud_blend_fresh(uint8_t *data)
+{
+    HudCompose *c = &st.hud_comp;
+    if (!hud_compose_geometry(c, (uint32_t)st.width, (uint32_t)st.height, (uint32_t)st.strides[0])) {
+        return;
+    }
+    if (!hud_frame_blendable()) {
+        hud_compose_forget(c);
+        return;
+    }
+    HudLayerFrame layers[HUD_SURFACE_LAYERS];
+    const int n = hud_layers_hold(&st.hud, c->width, c->height, hud_layers_now_ns(), layers);
+    hud_compose_apply(c, data, layers, n);
+    hud_layers_release(&st.hud);
+}
+
+// Repeats rebuild from last_buf's saved clean tiles: a held frame never gets the HUD twice.
+static GstBuffer *repeat_frame(bool *keep)
+{
+    *keep = false;
+    if (!st.last_buf) {
+        return NULL;
+    }
+    HudCompose *c = &st.hud_comp;
+    const gsize size = gst_buffer_get_size(st.last_buf);
+    const bool fits = st.hud_on && c->covered && c->width == (uint32_t)st.width && c->height == (uint32_t)st.height
+                      && size == (gsize)c->stride * c->height && hud_frame_blendable();
+    HudLayerFrame layers[HUD_SURFACE_LAYERS];
+    const int n = fits ? hud_layers_hold(&st.hud, c->width, c->height, hud_layers_now_ns(), layers) : 0;
+    if (!fits || hud_compose_same(c, layers, n)) {
+        hud_layers_release(&st.hud);
+        return gst_buffer_ref(st.last_buf);
+    }
+    GstBuffer *buf = frame_buffer(size);
+    GstMapInfo src, dst;
+    if (!gst_buffer_map(buf, &dst, GST_MAP_WRITE)) {
+        hud_layers_release(&st.hud);
+        gst_buffer_unref(buf);
+        return gst_buffer_ref(st.last_buf);
+    }
+    if (!gst_buffer_map(st.last_buf, &src, GST_MAP_READ)) {
+        hud_layers_release(&st.hud);
+        gst_buffer_unmap(buf, &dst);
+        gst_buffer_unref(buf);
+        return gst_buffer_ref(st.last_buf);
+    }
+    memcpy(dst.data, src.data, size);
+    gst_buffer_unmap(st.last_buf, &src);
+    hud_compose_restore(c, dst.data);
+    hud_compose_apply(c, dst.data, layers, n);
+    hud_layers_release(&st.hud);
+    gst_buffer_unmap(buf, &dst);
+    *keep = true;
+    return buf;
+}
+
+typedef struct {
+    GstBuffer *buf;
+    int width, height, stride;
+    bool rgbx;
+    char *path;
+} SnapshotJob;
+
+static gpointer write_snapshot(gpointer data)
+{
+    SnapshotJob *j = data;
+    GstMapInfo mi;
+    bool ok = false;
+    if (gst_buffer_map(j->buf, &mi, GST_MAP_READ)) {
+        char *tmp = g_strdup_printf("%s.tmp", j->path);
+        char *dims = g_strdup_printf("%s.dims", j->path);
+        FILE *f = fopen(tmp, "wb");
+        ok = f != NULL;
+        const size_t row = (size_t)j->width * 4;
+        uint8_t *line = g_malloc(row);
+        for (int y = 0; ok && y < j->height; y++) {
+            memcpy(line, mi.data + (size_t)y * j->stride, row);
+            for (size_t x = 0; j->rgbx && x < row; x += 4) {
+                const uint8_t r = line[x];
+                line[x] = line[x + 2];
+                line[x + 2] = r;
+            }
+            ok = fwrite(line, 1, row, f) == row;
+        }
+        g_free(line);
+        if (f && fclose(f) != 0) {
+            ok = false;
+        }
+        FILE *d = ok ? fopen(dims, "w") : NULL;
+        if (d) {
+            fprintf(d, "%d %d\n", j->width, j->height);
+            ok = fclose(d) == 0;
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            ok = rename(tmp, j->path) == 0;
+        }
+        if (!ok) {
+            unlink(tmp);
+        }
+        g_free(tmp);
+        g_free(dims);
+        gst_buffer_unmap(j->buf, &mi);
+    }
+    if (!ok) {
+        log_msg("WARN: snapshot: could not write %s", j->path);
+    }
+    gst_buffer_unref(j->buf);
+    g_free(j->path);
+    g_free(j);
+    g_atomic_int_set(&st.snap_busy, 0);
+    return NULL;
+}
+
+static void snapshot_frame(GstBuffer *out)
+{
+    if (!st.snap_armed || st.width <= 0 || st.height <= 0) {
+        return;
+    }
+    if (gst_buffer_get_size(out) < (gsize)st.strides[0] * st.height) {
+        return;
+    }
+    st.snap_armed = false;
+    g_atomic_int_set(&st.snap_busy, 1);
+    SnapshotJob *j = g_new0(SnapshotJob, 1);
+    j->buf = gst_buffer_ref(out);
+    j->width = st.width;
+    j->height = st.height;
+    j->stride = st.strides[0];
+    j->rgbx = g_strcmp0(fourcc_to_gst(st.fourcc), "RGBx") == 0;
+    j->path = g_strdup(st.snap_path);
+    GThread *t = g_thread_try_new("vkcap-snapshot", write_snapshot, j, NULL);
+    if (t) {
+        g_thread_unref(t);
+    } else {
+        log_msg("WARN: snapshot: no thread for it, skipped");
+        gst_buffer_unref(j->buf);
+        g_free(j->path);
+        g_free(j);
+        g_atomic_int_set(&st.snap_busy, 0);
+    }
+}
+
+static gboolean poll_snapshot(gpointer user)
+{
+    (void)user;
+    if (st.snap_armed || g_atomic_int_get(&st.snap_busy)) {
+        return G_SOURCE_CONTINUE;
+    }
+    char *req = g_strdup_printf("%s.req", st.snap_path);
+    if (unlink(req) == 0) {
+        st.snap_armed = true;
+    }
+    g_free(req);
+    return G_SOURCE_CONTINUE;
+}
+
+static bool stamp_and_push(GstBuffer *out, guint64 steps, bool keep, bool fill);
+
 // Build a buffer from the current shared frame (or repeat the last good frame
 // while the layer is transiently gone) and push it into the pipeline. Shared by
 // the fps timer (on_tick) and the per-present signal (on_present_signal). `steps`
@@ -682,6 +924,7 @@ static bool push_one_frame(guint64 steps)
     }
 
     GstBuffer *out = NULL;
+    bool keep = false;
 
     if (st.have_frame && st.zerocopy && (st.cuda_src || st.map_ptr)) {
         // Zero-copy: one GPU copy (or, on the fallback, an upload from the host map)
@@ -702,7 +945,7 @@ static bool push_one_frame(guint64 steps)
         // overwrites it on cs2's next present). Single plane assumed.
         const size_t row = (size_t)st.strides[0];
         const size_t sz  = row * (size_t)st.height;
-        GstBuffer *buf = gst_buffer_new_allocate(NULL, sz, NULL);
+        GstBuffer *buf = frame_buffer(sz);
         GstMapInfo mi;
         if (!gst_buffer_map(buf, &mi, GST_MAP_WRITE)) { gst_buffer_unref(buf); return true; }
 
@@ -718,14 +961,29 @@ static bool push_one_frame(guint64 steps)
         // repeat the last good frame instead, so a seek shows a brief hold→new-view
         // rather than a black flash. Capped (~3s) so a genuinely black scene isn't
         // frozen forever. Checked while still mapped.
+        if (st.hud_on) {
+            flush_frame_ack();
+        }
         bool black = st.hold_black && st.last_buf
                      && frame_is_black(mi.data, st.strides[0], st.height);
+        const bool held = black && st.black_held < st.fps * 3;
+        if (st.hud_on && !held) {
+            hud_blend_fresh(mi.data);
+        }
         gst_buffer_unmap(buf, &mi);
 
-        if (black && st.black_held < st.fps * 3) {
+        if (held) {
             st.black_held++;
             gst_buffer_unref(buf);
-            out = gst_buffer_ref(st.last_buf);   // hold last good frame over the reload
+            if (hud_mode()) {
+                out = repeat_frame(&keep);
+            } else {
+                out = gst_buffer_ref(st.last_buf);   // hold last good frame over the reload
+            }
+        } else if (hud_mode()) {
+            st.black_held = 0;
+            keep = true;
+            out = buf;
         } else {
             st.black_held = 0;
             // Keep this as the "last good frame" to repeat if the layer blips.
@@ -736,10 +994,20 @@ static bool push_one_frame(guint64 steps)
     } else if (st.last_buf) {
         // Layer transiently gone (cs2 swapchain rebuild on seek): repeat the last
         // frame so the stream holds instead of dying + tripping client reconnects.
-        out = gst_buffer_ref(st.last_buf);
+        if (hud_mode()) {
+            out = repeat_frame(&keep);
+        } else {
+            out = gst_buffer_ref(st.last_buf);
+        }
     } else {
         return true;  // nothing captured yet
     }
+
+    return stamp_and_push(out, steps, keep, false);
+}
+
+static bool stamp_and_push(GstBuffer *out, guint64 steps, bool keep, bool fill)
+{
 
     if (st.fixed_ts) {
         // Present N = base + N/fps. The base is the pipeline running time at the first
@@ -758,7 +1026,7 @@ static bool push_one_frame(guint64 steps)
             // offset from the clock.
             const GstClockTimeDiff lag = GST_CLOCK_DIFF(pts, rt);
             if (st.grid_lag_frames == 0 || lag < st.grid_lag_min) st.grid_lag_min = lag;
-            if (++st.grid_lag_frames >= FRAME_PTS_GRID_WINDOW_FRAMES) {
+            if (!fill && ++st.grid_lag_frames >= FRAME_PTS_GRID_WINDOW_FRAMES) {
                 const GstClockTimeDiff max_off = (GstClockTimeDiff)
                     gst_util_uint64_scale(FRAME_PTS_GRID_MAX_LAG_FRAMES, GST_SECOND, st.fps);
                 if (st.grid_lag_min > max_off) {
@@ -802,6 +1070,15 @@ static bool push_one_frame(guint64 steps)
         GST_BUFFER_PTS(out) = pts;
         GST_BUFFER_DTS(out) = GST_CLOCK_TIME_NONE;
         GST_BUFFER_DURATION(out) = gst_util_uint64_scale(1, GST_SECOND, st.fps);
+    }
+    if (keep) {
+        if (st.last_buf) {
+            gst_buffer_unref(st.last_buf);
+        }
+        st.last_buf = gst_buffer_ref(out);
+    }
+    if (st.snap_path) {
+        snapshot_frame(out);
     }
 
     // Default: PTS is stamped by appsrc (do-timestamp=TRUE); downstream videorate locks CFR.
@@ -851,7 +1128,11 @@ static gboolean on_present_signal(gint fd, GIOCondition cond, gpointer user)
     if (!st.present_locked) engage_present_lock();
     st.present_signals += cnt;
     const gint64 t0 = g_get_monotonic_time();
-    const bool ok = push_one_frame(cnt);
+    if (st.ack_fd >= 0) {
+        st.ack_pending += cnt;
+    }
+    const guint64 steps = st.idle_fill ? idle_fill_present(&st.idle, t0, cnt) : cnt;
+    const bool ok = push_one_frame(steps);
     const gint64 took = g_get_monotonic_time() - t0;
     st.dbg_wakeups++;
     st.dbg_read_us_sum += took;
@@ -863,12 +1144,69 @@ static gboolean on_present_signal(gint fd, GIOCondition cond, gpointer user)
     // be handled before the texture message) left our total short for good and every
     // later frame waited the layer's full 20ms ack timeout. Without frame_ack there is
     // no ack socket (ack_fd < 0); an unpatched layer just never reads it.
-    if (st.ack_fd >= 0) {
-        st.ack_count += cnt;
-        ssize_t w = send(st.ack_fd, &st.ack_count, sizeof(st.ack_count), MSG_DONTWAIT | MSG_NOSIGNAL);
-        (void)w;
-    }
+    flush_frame_ack();
     if (!ok) { st.present_src = 0; return G_SOURCE_REMOVE; }
+    return G_SOURCE_CONTINUE;
+}
+
+// A dead cs2 must not hide behind repeats; a pidfd stays right across pid reuse and zombies.
+static bool cs2_exited(void)
+{
+    struct pollfd p = { .fd = st.layer_pidfd, .events = POLLIN };
+    if (!st.layer_exited && p.fd >= 0 && poll(&p, 1, 0) > 0) {
+        st.layer_exited = true;
+        log_msg("cs2 exited: no more repeats of its last frame");
+    }
+    return st.layer_exited;
+}
+
+static void follow_layer_process(int fd)
+{
+    struct ucred peer = { 0 };
+    socklen_t len = sizeof(peer);
+    if (st.layer_pidfd >= 0) {
+        close(st.layer_pidfd);
+        st.layer_pidfd = -1;
+    }
+    st.layer_exited = false;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
+        st.layer_pidfd = (int)syscall(SYS_pidfd_open, peer.pid, 0);
+    }
+    if (st.layer_pidfd < 0) {
+        log_msg("WARN: idle fill: cannot watch cs2's process: %s", strerror(errno));
+    }
+}
+
+// Present-lock removed the tick timer: without this a cs2 loading a map stalls the stream.
+static gboolean on_idle_fill(gpointer user)
+{
+    (void)user;
+    if (!st.playing || !st.present_locked || st.eos.sent_us) {
+        return G_SOURCE_CONTINUE;
+    }
+    struct pollfd poke = { .fd = st.present_efd, .events = POLLIN };
+    if (poll(&poke, 1, 0) != 0 || cs2_exited()) {
+        return G_SOURCE_CONTINUE;
+    }
+    const gint64 now_us = g_get_monotonic_time();
+    const guint64 steps = idle_fill_due(&st.idle, now_us);
+    if (steps == 0) {
+        return G_SOURCE_CONTINUE;
+    }
+    bool keep = false;
+    GstBuffer *out = repeat_frame(&keep);
+    if (!out) {
+        return G_SOURCE_CONTINUE;
+    }
+    st.idle_fills++;
+    if (now_us - MAX(st.idle.present_us, st.silent_logged_us) >= 30 * G_TIME_SPAN_SECOND) {
+        st.silent_logged_us = now_us;
+        log_msg("cs2 has presented nothing for %" G_GINT64_FORMAT "s: repeating its last frame", (now_us - st.idle.present_us) / G_TIME_SPAN_SECOND);
+    }
+    if (!stamp_and_push(out, steps, keep, true)) {
+        st.idle_src = 0;
+        return G_SOURCE_REMOVE;
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -890,6 +1228,10 @@ static gboolean on_debug_tick(gpointer user)
     st.dbg_wakeups = 0;
     st.dbg_read_us_sum = 0;
     st.dbg_read_us_max = 0;
+    if (st.idle_fills > 0) {
+        log_msg("DEBUG idle-fill: %llu repeats while cs2 was silent", (unsigned long long)st.idle_fills);
+        st.idle_fills = 0;
+    }
     if (st.fixed_ts && st.pts_frames > 0) {
         // Game time (presents/fps) vs wall-clock over the same frames. Negative =
         // render fell behind the pacing grid (a stall the layer couldn't catch up).
@@ -1001,6 +1343,8 @@ static gboolean on_client_data(gint fd, GIOCondition cond, gpointer user)
             for (int i = 0; i < nfd; i++) if (got_fds[i] >= 0) close(got_fds[i]);
             break;
         }
+        const bool resized = st.width != td->width || st.height != td->height || st.strides[0] != td->strides[0]
+                             || st.fourcc != (uint32_t)td->format;
         // new shared texture -> drop the old mapping/fds
         release_frame();
         st.width = td->width; st.height = td->height; st.fourcc = (uint32_t)td->format;
@@ -1010,6 +1354,15 @@ static gboolean on_client_data(gint fd, GIOCondition cond, gpointer user)
         st.nfd = nfd;
         memcpy(st.fds, got_fds, sizeof(st.fds));
         st.caps_set = false; // geometry may have changed
+        if (hud_mode() && resized && st.last_buf) {
+            gst_buffer_unref(st.last_buf);
+            st.last_buf = NULL;
+            hud_compose_forget(&st.hud_comp);
+            log_msg("new frame size or format (%dx%d): the held frame is dropped", st.width, st.height);
+        }
+        if (st.hud_on) {
+            hud_layers_set_size(&st.hud, st.width, st.height);
+        }
 
         if (st.test_mode) {
             test_handle_frame();
@@ -1099,6 +1452,9 @@ static gboolean on_listen(gint fd, GIOCondition cond, gpointer user)
     }
     log_msg("layer connected (fd=%d)", cfd);
     st.client_fd = cfd;
+    if (st.idle_fill) {
+        follow_layer_process(cfd);
+    }
     st.client_src = g_unix_fd_add(cfd, G_IO_IN | G_IO_HUP | G_IO_ERR, on_client_data, NULL);
     return G_SOURCE_CONTINUE;
 }
@@ -1147,6 +1503,10 @@ static gboolean on_sigint(gpointer user)
     log_msg("SIGINT — sending EOS and finalizing");
     if (st.tick_src)    { g_source_remove(st.tick_src);    st.tick_src = 0; }
     if (st.present_src) { g_source_remove(st.present_src); st.present_src = 0; }
+    if (st.idle_src) {
+        g_source_remove(st.idle_src);
+        st.idle_src = 0;
+    }
     // No more reads: closing our ack end tells the layer to stop waiting on us now,
     // instead of timing out on every present until it notices the disconnect.
     if (st.ack_fd >= 0) { close(st.ack_fd); st.ack_fd = -1; st.handoff = false; }
@@ -1218,7 +1578,9 @@ static int make_listen_socket(void)
 static gboolean poll_hud_ctl(gpointer user)
 {
     (void)user;
-    if (!st.hud_pad || !st.hud_ctl_path) return G_SOURCE_REMOVE;
+    if ((!st.hud_pad && !st.hud_on) || !st.hud_ctl_path) {
+        return G_SOURCE_REMOVE;
+    }
     FILE *f = fopen(st.hud_ctl_path, "r");
     if (!f) return G_SOURCE_CONTINUE;
     int c = fgetc(f);
@@ -1226,8 +1588,14 @@ static gboolean poll_hud_ctl(gpointer user)
     int v = (c == '0') ? 0 : (c == '1') ? 1 : st.hud_visible;
     if (v != st.hud_visible) {
         st.hud_visible = v;
-        g_object_set(st.hud_pad, "alpha", v ? 1.0 : 0.0, NULL);
-        log_msg("hud overlay %s (compositor alpha)", v ? "shown" : "hidden");
+        if (st.hud_pad) {
+            g_object_set(st.hud_pad, "alpha", v ? 1.0 : 0.0, NULL);
+            log_msg("hud overlay %s (compositor alpha)", v ? "shown" : "hidden");
+        }
+        if (st.hud_on) {
+            st.hud.hidden = !v;
+            log_msg("hud layers %s", v ? "shown" : "hidden");
+        }
     }
     return G_SOURCE_CONTINUE;
 }
@@ -1253,6 +1621,13 @@ int main(int argc, char **argv)
     st.pace_skip = getenv("VKCAP_PACE_SKIP") && atoi(getenv("VKCAP_PACE_SKIP")) != 0;
     { const char *p = getenv("VKCAP_TIMING_FILE"); st.timing_path = (p && *p) ? p : NULL; }
     st.frame_ack = getenv("VKCAP_FRAME_ACK") && atoi(getenv("VKCAP_FRAME_ACK")) != 0;
+    { const char *p = getenv("VKCAP_HUD_SURFACES"); st.hud_socket = (p && *p) ? p : NULL; }
+    st.idle_fill = getenv("VKCAP_IDLE_FILL") && atoi(getenv("VKCAP_IDLE_FILL")) != 0;
+    { const char *p = getenv("VKCAP_SNAPSHOT"); st.snap_path = (p && *p) ? p : NULL; }
+    if (st.idle_fill && (st.zerocopy || st.ready_path || st.start_path || st.timing_path || (st.frame_pts && !st.pace_skip))) {
+        log_msg("WARN: VKCAP_IDLE_FILL is for live capture only: off for this clip");
+        st.idle_fill = false;
+    }
     st.ack_fd = st.ack_peer = -1;
     for (int i = 0; i < 4; i++) st.fds[i] = -1;
 
@@ -1306,6 +1681,18 @@ int main(int argc, char **argv)
         GstBus *bus = gst_element_get_bus(st.pipeline);
         gst_bus_add_watch(bus, on_bus, NULL);
         gst_object_unref(bus);
+        if (st.hud_socket) {
+            const char *isa = "";
+            hud_layers_init(&st.hud, log_msg);
+            st.hud_comp.blend = hud_blend_row_best(&isa);
+            st.hud_on = hud_layers_listen(&st.hud, st.hud_socket);
+            if (st.hud_on) {
+                log_msg("hud layers: listening on %s (blend %s%s)", st.hud_socket, isa,
+                        st.zerocopy ? "; zero-copy frames are not blended" : "");
+            } else {
+                log_msg("WARN: hud layers: cannot listen on %s: %s — no HUD in this capture", st.hud_socket, strerror(errno));
+            }
+        }
         // HUD toggle: grab the compositor's HUD pad (sink_1) for poll_hud_ctl,
         // when a 'comp' element + VKCAP_HUD_CTL exist.
         const char *hud_ctl = getenv("VKCAP_HUD_CTL");
@@ -1321,6 +1708,12 @@ int main(int argc, char **argv)
                 } else {
                     log_msg("hud toggle: compositor 'comp' has no sink_1 pad — toggle disabled");
                 }
+            }
+            if (st.hud_on && !st.hud_ctl_path) {
+                st.hud_ctl_path = g_strdup(hud_ctl);
+                st.hud_visible = 1;
+                poll_hud_ctl(NULL);
+                log_msg("hud toggle armed (layers <- %s)", hud_ctl);
             }
         }
         // READY (not PLAYING): we flip to PLAYING when the first frame arrives, so
@@ -1364,8 +1757,17 @@ int main(int argc, char **argv)
         guint interval_ms = (guint)(1000 / st.fps);
         if (interval_ms < 1) interval_ms = 1;   // clamp: absurd VKCAP_FPS -> 0 -> busy loop
         st.tick_src = g_timeout_add(interval_ms, on_tick, NULL);
-        if (st.hud_pad) g_timeout_add(250, poll_hud_ctl, NULL);
+        if (st.hud_pad || (st.hud_on && st.hud_ctl_path)) {
+            g_timeout_add(250, poll_hud_ctl, NULL);
+        }
         if (st.debug)   g_timeout_add_seconds(1, on_debug_tick, NULL);
+        if (st.idle_fill) {
+            idle_fill_init(&st.idle, st.fps);
+            st.idle_src = g_timeout_add(interval_ms, on_idle_fill, NULL);
+        }
+        if (st.snap_path && !st.zerocopy) {
+            g_timeout_add(250, poll_snapshot, NULL);
+        }
     } else {
         // TEST mode always terminates: the layer may send texture metadata only
         // ONCE (then you sample asynchronously), so don't rely on the frame count.
@@ -1406,6 +1808,17 @@ int main(int argc, char **argv)
         gst_object_unref(st.pipeline);
     }
     release_frame();
+    if (st.hud_on) {
+        hud_layers_close(&st.hud);
+    }
+    hud_compose_free(&st.hud_comp);
+    if (st.layer_pidfd >= 0) {
+        close(st.layer_pidfd);
+    }
+    if (st.frame_pool) {
+        gst_buffer_pool_set_active(st.frame_pool, FALSE);
+        gst_object_unref(st.frame_pool);
+    }
     if (st.cuda_pool) { gst_buffer_pool_set_active(st.cuda_pool, FALSE); gst_object_unref(st.cuda_pool); }
     if (st.cuda_ctx) gst_object_unref(st.cuda_ctx);
     if (st.present_src) g_source_remove(st.present_src);
