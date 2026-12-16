@@ -815,7 +815,12 @@ def stamped_on_the_clock(name, *scripts, reference=True, lead=1, behind=2, frame
         stamps = Stamps(out)
         told, tell = os.pipe()
         os.set_blocking(told, False)
-        marks, ends, seen, counted = [], [], [], 0
+        marks, ends, seen, counted, early = [], [], [], 0, 0
+
+        def put_backs():
+            said = open(os.path.join(tmp, "consumer.log")).read()
+            return [line for line in said.splitlines() if "re-anchored" in line or "slewing back" in line]
+
         for n, script in enumerate(scripts):
             if n > 0:
                 time.sleep(1.5)
@@ -827,7 +832,10 @@ def stamped_on_the_clock(name, *scripts, reference=True, lead=1, behind=2, frame
                 if stamps.count > count:
                     seen.append((time.monotonic(), time.monotonic() - stamps.last / 1e9))
                 try:
-                    marks += [time.monotonic()] * len(os.read(told, 16))
+                    told_now = [time.monotonic()] * len(os.read(told, 16))
+                    if not marks:
+                        early = len(put_backs())
+                    marks += told_now
                     counted = stamps.count
                 except BlockingIOError:
                     pass
@@ -842,7 +850,9 @@ def stamped_on_the_clock(name, *scripts, reference=True, lead=1, behind=2, frame
             fail(f"{name}: only {stamps.count - counted} frames came out, seen in {len(after)} looks")
         if another and "another cs2 connected" not in said:
             fail(f"{name}: it was not taken for another cs2")
-        clock = min(raw for at, raw in seen if at < marks[0]) if reference else ends[0] - 0.05
+        # A busy runner can start the stamps ahead of the clock, and that lead is eased out
+        # before the first mark.
+        clock = min([raw for at, raw in seen if at < marks[0]][-20:]) if reference else ends[0] - 0.05
         ahead = max(clock - raw for at, raw in seen if at >= marks[0]) * 60
         late = (sorted(after[:25])[12] - clock) * 60
         print(f"  {name}: the stamps were at most {ahead:.1f} frames ahead of the clock, and {late:.1f} behind")
@@ -850,9 +860,12 @@ def stamped_on_the_clock(name, *scripts, reference=True, lead=1, behind=2, frame
             fail(f"{name}: the stamps ran {ahead:.1f} frames ahead of the clock")
         if late > behind + 0.6:
             fail(f"{name}: the stamps were {late:.1f} frames behind the clock")
-        moved = [line for line in said.splitlines() if "re-anchored" in line or "slewing back" in line]
+        first, moved = put_backs()[:early], put_backs()[early:]
+        if any("re-anchored" in line for line in first):
+            fail(f"{name}: the stamps fell behind the clock at the start: {first}")
         if moved and not put_back:
             fail(f"{name}: the stamps had to be put back on the clock: {moved}")
+        return moved
 
 
 # The poke ends the consumer's own timer, whose ticks would stamp frames ahead of the clock.
@@ -860,7 +873,7 @@ def first_cs2(layer, mark):
     poke(layer)
     time.sleep(0.05)
     layer.texture(SMALL, 1)
-    presents(layer, range(1, 91))
+    presents(layer, range(1, 151))
     mark()
 
 
@@ -895,6 +908,25 @@ def a_cs2_that_ends_before_its_first_stamp_leaves_no_lead():
         time.sleep(0.05)
 
     stamped_on_the_clock("a cs2 that ended before its first stamp, and a new one", first, second_cs2, reference=False, lead=6, behind=6)
+
+
+def a_lead_is_taken_back_once():
+    def script(layer, mark):
+        first_cs2(layer, mark)
+        for fid in range(151, 166):
+            layer.paced_present(fid)
+        layer.slot -= 5
+        for fid in range(166, 391):
+            layer.paced_present(fid)
+        mark()
+        for fid in range(391, 511):
+            layer.paced_present(fid)
+
+    moved = stamped_on_the_clock("a cs2 that counts five slots too many", script, lead=5, behind=1, put_back=True)
+    if not any("slewing back" in line for line in moved):
+        fail("five slots too many put no lead on the stamps")
+    if any("re-anchored" in line for line in moved):
+        fail(f"taking a lead back left the stamps behind the clock: {moved}")
 
 
 def without_the_idle_fill_the_first_stamp_counts_every_slot():
@@ -1099,7 +1131,7 @@ def inert_next_to_main():
 
 if __name__ == "__main__":
     MAIN = sys.argv[2] if len(sys.argv) > 2 else "-"
-    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_ends_before_its_first_stamp_leaves_no_lead, without_the_idle_fill_the_first_stamp_counts_every_slot, a_cs2_that_connects_again_is_stamped_on_the_clock, pokes_without_a_connection_are_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
+    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_ends_before_its_first_stamp_leaves_no_lead, a_lead_is_taken_back_once, without_the_idle_fill_the_first_stamp_counts_every_slot, a_cs2_that_connects_again_is_stamped_on_the_clock, pokes_without_a_connection_are_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
     names = sys.argv[3:]
     if names:
         tests = [globals()[n] for n in names]

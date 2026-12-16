@@ -1053,6 +1053,8 @@ static bool stamp_and_push(GstBuffer *out, guint64 steps, bool keep, bool fill)
                 st.pts_base -= (GstClockTime)(-step);
                 pts -= (GstClockTime)(-step);
                 st.grid_slew -= step;
+                // The next window must not find this part of the lead again and take it back twice.
+                st.grid_lag_min -= step;
             }
         } else if (rt > pts + FRAME_PTS_MAX_LAG) {
             // Fixed timestep: if the render can't hold the rate, game time (and these

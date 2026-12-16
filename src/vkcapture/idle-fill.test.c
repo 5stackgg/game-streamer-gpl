@@ -56,6 +56,7 @@ static void stamp(Stamps *s, int64_t rt, uint64_t steps, bool fill)
         s->base += step;
         pts += step;
         s->slew -= step;
+        s->lag_min -= step;
     }
     CHECK(s->frames <= 1 || pts > s->last_pts);
     s->last_pts = pts;
