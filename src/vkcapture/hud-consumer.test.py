@@ -126,7 +126,18 @@ class Layer:
         self.mem[:] = frame_bytes(fid, self.geom)
         os.write(self.efd, struct.pack("<Q", 1))
         self.pokes += 1
+        self.wait_read()
         time.sleep(1 / FPS)
+
+    # Without the handoff nothing else stops this drawing over a frame a busy machine's
+    # consumer has not copied yet. It takes the poke first, then copies.
+    def wait_read(self):
+        deadline = time.monotonic() + 3
+        while select.select([self.efd], [], [], 0)[0]:
+            if time.monotonic() > deadline:
+                fail("the consumer never took a present")
+            time.sleep(0.001)
+        time.sleep(0.005)
 
     def restart_grid(self):
         self.anchor = time.monotonic()
@@ -138,6 +149,7 @@ class Layer:
         slot = max(self.slot + 1, int((time.monotonic() - self.anchor) * self.fps))
         self.mem[:] = frame_bytes(fid, self.geom)
         os.write(self.efd, struct.pack("<Q", slot - self.slot))
+        self.pokes += slot - self.slot
         self.slot = slot
 
     def acked(self):
@@ -1020,7 +1032,10 @@ def footprint(consumer, settings):
                 if not select.select([layer.ack], [], [], 3)[0]:
                     fail(f"present {fid} was never acked")
                 waits.append(time.monotonic() - sent)
-                acked.append(struct.unpack("<Q", os.read(layer.ack, 8))[0])
+                total, = struct.unpack("<Q", os.read(layer.ack, 8))
+                acked.append(fid if total == layer.pokes else f"{total} of {layer.pokes} slots at present {fid}")
+            else:
+                layer.wait_read()
 
         def text_of(name):
             path = env.get(name)
