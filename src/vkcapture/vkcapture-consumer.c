@@ -57,6 +57,7 @@
 
 #include "capture.h"
 #include "flow-diag.h"
+#include "srt-diag.h"
 #include "eos-drain.h"
 #include "hud-surface.h"
 #include "hud-blend.h"
@@ -145,6 +146,7 @@ struct state {
     GstAppSrc  *appsrc;
     VkcapFlowDiag *flow_diag;    // VKCAP_PIPELINE_DIAG=1: metadata counters only
     guint       flow_diag_src;
+    VkcapSrtDiag *srt_diag;
     bool        caps_set;
     bool        playing;         // pipeline moved to PLAYING (on first frame)
     int         fps;
@@ -1296,6 +1298,13 @@ static gboolean on_flow_diag_tick(gpointer user)
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean on_srt_diag_tick(gpointer user)
+{
+    (void)user;
+    vkcap_srt_diag_report(st.srt_diag, emit_flow_diag);
+    return G_SOURCE_CONTINUE;
+}
+
 // ---- TEST mode: log + dump one frame -------------------------------------
 static void test_handle_frame(void)
 {
@@ -1764,6 +1773,8 @@ int main(int argc, char **argv)
         st.flow_diag = vkcap_flow_start(st.pipeline,
             g_strcmp0(getenv("VKCAP_PIPELINE_DIAG"), "1") == 0);
         if (st.flow_diag) st.flow_diag_src = g_timeout_add_seconds(5, on_flow_diag_tick, NULL);
+        st.srt_diag = vkcap_srt_diag_start(st.pipeline, getenv("VKCAP_SRT_DIAG_S"));
+        if (st.srt_diag) g_timeout_add(st.srt_diag->interval_ms, on_srt_diag_tick, NULL);
         gst_element_set_state(st.pipeline, GST_STATE_READY);
     } else {
         log_msg("TEST mode: will log %d texture update(s), dump to %s, no encode",
