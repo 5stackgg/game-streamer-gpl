@@ -101,6 +101,8 @@ typedef struct {
     const uint8_t *coverage;
     uint64_t gen;
     uint64_t published;
+    uint8_t *base;
+    size_t len;
 } HudLayerFrame;
 
 typedef struct {

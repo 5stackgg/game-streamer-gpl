@@ -175,7 +175,7 @@ static void expected_blend(Frame *f, const Layer *l)
 
 static HudLayerFrame as_frame(const Layer *l, uint64_t gen, uint64_t published)
 {
-    HudLayerFrame f = { l->pixels, l->coverage, gen, published };
+    HudLayerFrame f = { l->pixels, l->coverage, gen, published, NULL, 0 };
     return f;
 }
 

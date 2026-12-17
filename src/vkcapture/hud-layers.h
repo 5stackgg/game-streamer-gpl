@@ -56,6 +56,7 @@ struct HudLayers {
     uint64_t next_gen;
     bool hidden;
     void (*log)(const char *fmt, ...);
+    void (*unmapping)(const uint8_t *base);
 };
 
 static inline uint64_t hud_layers_now_ns(void)
@@ -95,6 +96,9 @@ static inline uint64_t hud_layers_started(int fd)
 static inline void hud_layers_unmap(HudConn *c)
 {
     if (c->mapped) {
+        if (c->owner->unmapping) {
+            c->owner->unmapping(c->view.base);
+        }
         munmap(c->view.base, c->view.len);
     }
     c->mapped = false;
@@ -466,6 +470,8 @@ static inline int hud_layers_hold(HudLayers *L, uint32_t width, uint32_t height,
             out[n].coverage = hud_surface_coverage(&c->view, slot);
             out[n].gen = c->gen;
             out[n].published = published;
+            out[n].base = c->view.base;
+            out[n].len = c->view.len;
             n++;
         }
     }

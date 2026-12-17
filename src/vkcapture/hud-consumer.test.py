@@ -17,6 +17,8 @@ import threading
 import time
 
 CONSUMER = sys.argv[1] if len(sys.argv) > 1 else "/tmp/vkcapture-consumer"
+# HUD_TEST_GPU=1 blends on the GPU (NVIDIA only): CI has none, so run it by hand in a streamer pod.
+GPU = os.environ.get("HUD_TEST_GPU") == "1"
 FPS = 30
 TILE = 32
 BIG = (160, 72, 0xAA)
@@ -119,6 +121,12 @@ class Layer:
                          color_space, pace_fps, frame_ack, pace_skip, opaque_fd, mem_size, b"\0" * 53)
         assert len(td) == 128
         socket.send_fds(self.sock, [td], [fd])
+        # A consumer that cannot import this image asks again, for the host-mapped one.
+        if GPU and select.select([self.sock], [], [], 0.3)[0]:
+            _, again, _, _ = socket.recv_fds(self.sock, 32, 2)
+            for old in again:
+                os.close(old)
+            socket.send_fds(self.sock, [td], [fd])
         os.close(fd)
         time.sleep(0.3)
 
@@ -232,7 +240,11 @@ def start(tmp, env_extra, sink="filesink location={out} sync=false"):
     env = {k: v for k, v in os.environ.items() if not k.startswith("VKCAP_")}
     env.update({"VKCAP_FPS": str(FPS)})
     env.update(env_extra)
-    proc = subprocess.Popen([CONSUMER, "appsrc name=vksrc ! " + sink.format(out=out)], env=env, stderr=log)
+    download = ""
+    if GPU:
+        env["VKCAP_ZEROCOPY"] = "1"
+        download = "cudadownload ! video/x-raw ! "
+    proc = subprocess.Popen([CONSUMER, "appsrc name=vksrc ! " + download + sink.format(out=out)], env=env, stderr=log)
     return proc, out, log
 
 
@@ -695,6 +707,36 @@ def a_poke_in_hand_is_not_filled_over():
     live("a consumer slow to reach its fill", 2, pokes_that_land_before_the_fill)
 
 
+def only_the_gpu_path_gives_up():
+    if not GPU:
+        return
+    cases = {
+        "an encoder that fails": ("identity error-after=5 ! filesink location={out} sync=false", True),
+        "a sink that fails": ("filesink location=/dev/full sync=false", False),
+    }
+    for name, (sink, gives_up) in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            off = os.path.join(tmp, "gpu-off")
+            proc, out, log = start(tmp, {"VKCAP_ZEROCOPY_OFF_FILE": off}, sink)
+            layer = Layer()
+            layer.texture(BIG, 0)
+            for fid in range(1, 60):
+                if proc.poll() is not None:
+                    break
+                layer.mem[:] = frame_bytes(fid, BIG)
+                os.write(layer.efd, struct.pack("<Q", 1))
+                time.sleep(1 / FPS)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                fail(f"{name}: the consumer went on")
+            log.close()
+            if os.path.exists(off) != gives_up:
+                fail(f"{name}: the next capture would {'not ' if gives_up else ''}go through the CPU")
+    print("  a failure in the GPU path sends the next capture through the CPU, a dead sink does not")
+
+
 def live_traffic():
     live("steady 36-44 ms (25 fps)", 1, traffic(20, lambda r: r.uniform(0.036, 0.044)))
     live("60 fps with 2 hitches a second", 1, traffic(15, lambda r: r.uniform(0.034, 0.050) if r.random() < 2 / 60 else 0))
@@ -1131,7 +1173,7 @@ def inert_next_to_main():
 
 if __name__ == "__main__":
     MAIN = sys.argv[2] if len(sys.argv) > 2 else "-"
-    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_ends_before_its_first_stamp_leaves_no_lead, a_lead_is_taken_back_once, without_the_idle_fill_the_first_stamp_counts_every_slot, a_cs2_that_connects_again_is_stamped_on_the_clock, pokes_without_a_connection_are_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, live_traffic]
+    tests = [inert_without_the_env, inert_next_to_main, blends_layers, holds_black_frames_with_the_hud, swaps_formats_without_blending_the_old_one, a_dead_cs2_is_not_hidden, a_new_cs2_never_resumes_the_old_ones_frame, a_new_cs2_is_stamped_on_the_clock, a_new_cs2_that_pokes_before_its_texture_is_stamped_on_the_clock, a_cs2_that_ends_before_its_first_stamp_leaves_no_lead, a_lead_is_taken_back_once, without_the_idle_fill_the_first_stamp_counts_every_slot, a_cs2_that_connects_again_is_stamped_on_the_clock, pokes_without_a_connection_are_stamped_on_the_clock, a_cs2_that_connects_again_keeps_its_frame, a_clip_gets_no_repeats, only_the_gpu_path_gives_up, live_traffic]
     names = sys.argv[3:]
     if names:
         tests = [globals()[n] for n in names]

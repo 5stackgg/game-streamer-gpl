@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -62,6 +63,7 @@
 #include "hud-surface.h"
 #include "hud-blend.h"
 #include "hud-layers.h"
+#include "hud-cuda.h"
 #include "idle-fill.h"
 
 static const char SOCK_NAME[] = "/com/obsproject/vkcapture";
@@ -89,6 +91,7 @@ typedef struct {
 } CudaExtMemBufferDesc;                         // CUDA_EXTERNAL_MEMORY_BUFFER_DESC
 #define CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD 1
 #define CUDA_EXTERNAL_MEMORY_DEDICATED           0x1
+#define CU_CTX_SCHED_BLOCKING_SYNC               0x4
 static struct {
     CUresult (*import)(CUexternalMemory *mem, const CudaExtMemHandleDesc *desc);
     CUresult (*map_buffer)(CUdeviceptr *ptr, CUexternalMemory mem, const CudaExtMemBufferDesc *desc);
@@ -136,6 +139,12 @@ struct state {
     bool        zerocopy;          // output CUDA memory (appsrc caps memory:CUDAMemory)
     bool        cuda_import;       // ask for / use the OPAQUE_FD import (else host map + upload)
     GstCudaContext *cuda_ctx;
+    CUcontext       cuda_own_ctx;
+    const char     *cuda_off_path;   // VKCAP_ZEROCOPY_OFF_FILE: made when the GPU path can't go on
+    int             cuda_failed;     // frames in a row the GPU didn't give
+    HudCuda         hud_cuda;
+    uint8_t        *cuda_stage;      // pinned copy of a host-mapped image, read with streaming loads
+    size_t          cuda_stage_len;
     GstBufferPool  *cuda_pool;
     GstVideoInfo    cuda_info;
     CUexternalMemory cuda_ext;
@@ -573,6 +582,24 @@ static GstClockTime running_time_now(void)
 }
 
 // ---- zero-copy (CUDA) -------------------------------------------------------
+// CUDA spins a core while it waits for the GPU unless its context says to sleep.
+static GstCudaContext *cuda_context_new(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    if (CuInit(0) == CUDA_SUCCESS && CuDeviceGet(&dev, 0) == CUDA_SUCCESS
+        && CuCtxCreate(&ctx, CU_CTX_SCHED_BLOCKING_SYNC, dev) == CUDA_SUCCESS) {
+        CuCtxPopCurrent(NULL);
+        GstCudaContext *wrapped = gst_cuda_context_new_wrapped(ctx, dev);
+        if (wrapped) {
+            st.cuda_own_ctx = ctx;
+            return wrapped;
+        }
+        CuCtxDestroy(ctx);
+    }
+    return gst_cuda_context_new(0);
+}
+
 // Load CUDA through gst-cuda, resolve the external-memory calls and make the
 // context we share with the pipeline. False => no CUDA at all (host-map only).
 static bool cuda_init(void)
@@ -581,7 +608,7 @@ static bool cuda_init(void)
         log_msg("WARN: zero-copy: CUDA library unavailable");
         return false;
     }
-    st.cuda_ctx = gst_cuda_context_new(0);
+    st.cuda_ctx = cuda_context_new();
     if (!st.cuda_ctx) {
         log_msg("WARN: zero-copy: couldn't create a CUDA context on device 0");
         return false;
@@ -765,12 +792,153 @@ static void hud_blend_fresh(uint8_t *data)
     hud_layers_release(&st.hud);
 }
 
+static void cuda_give_up(const char *why)
+{
+    log_msg("WARN: zero-copy: %s — the next capture goes through the CPU", why);
+    if (st.cuda_off_path) {
+        FILE *f = fopen(st.cuda_off_path, "w");
+        if (f) {
+            fclose(f);
+        }
+    }
+}
+
+// A crash with the frames on the GPU leaves the same mark: the next capture blends on the CPU.
+static void on_crash(int sig)
+{
+    if (st.cuda_off_path) {
+        int fd = open(st.cuda_off_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    raise(sig);
+}
+
+static void mark_crashes(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_crash;
+    sa.sa_flags = SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
+// False once a second of frames has not come from the GPU: the capture ends and the next one blends on the CPU.
+static bool cuda_frame_failed(void)
+{
+    if (++st.cuda_failed < st.fps) {
+        return true;
+    }
+    cuda_give_up("no frame from the GPU for a second");
+    g_main_loop_quit(st.loop);
+    return false;
+}
+
+static void hud_layer_unmapping(const uint8_t *base)
+{
+    if (st.hud_cuda.ctx) {
+        hud_cuda_unpin(&st.hud_cuda, base);
+    }
+}
+
+// cs2's frame (fresh) or the kept one, with the HUD, in a CUDA buffer. False: nothing to push.
+static bool cuda_hud_compose(GstBuffer *buf, bool fresh, const HudLayerFrame *layers, int n, bool *black)
+{
+    GstVideoFrame vf;
+    if (!gst_video_frame_map(&vf, &st.cuda_info, buf, GST_MAP_WRITE | GST_MAP_CUDA)) {
+        log_msg("WARN: zero-copy: couldn't map a CUDA buffer");
+        return false;
+    }
+    CUDA_MEMCPY2D src;
+    memset(&src, 0, sizeof(src));
+    const bool pushed = gst_cuda_context_push(st.cuda_ctx);
+    bool ok = pushed;
+    if (ok && fresh) {
+        src.srcMemoryType = st.cuda_src ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+        src.srcPitch = (size_t)st.strides[0];
+        src.srcDevice = st.cuda_src ? st.cuda_src + (CUdeviceptr)st.offsets[0] : 0;
+        src.WidthInBytes = (size_t)st.width * 4;
+        src.Height = (size_t)st.height;
+        if (!st.cuda_src) {
+            const size_t len = (size_t)st.strides[0] * (size_t)st.height;
+            if (st.cuda_stage_len != len) {
+                if (st.cuda_stage) {
+                    CuMemFreeHost(st.cuda_stage);
+                }
+                st.cuda_stage_len = 0;
+                st.cuda_stage = NULL;
+                if (CuMemAllocHost((void **)&st.cuda_stage, len) == CUDA_SUCCESS) {
+                    st.cuda_stage_len = len;
+                }
+            }
+            ok = st.cuda_stage != NULL;
+            if (ok) {
+                wc_copy(st.cuda_stage, (const uint8_t *)st.map_ptr + st.offsets[0], len);
+                src.srcHost = st.cuda_stage;
+            }
+        }
+    }
+    if (ok) {
+        ok = hud_cuda_geometry(&st.hud_cuda, (uint32_t)st.width, (uint32_t)st.height)
+             && (fresh || st.hud_cuda.clean_valid)
+             && hud_cuda_compose(&st.hud_cuda, (CUdeviceptr)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
+                                 (size_t)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0), fresh ? &src : NULL, st.flip,
+                                 layers, n, (uint32_t)st.strides[0], black);
+    }
+    if (pushed) {
+        gst_cuda_context_pop(NULL);
+    }
+    gst_video_frame_unmap(&vf);
+    if (!ok && st.cuda_failed == 0) {
+        log_msg("WARN: zero-copy: the GPU did not compose a frame");
+    }
+    return ok;
+}
+
+static int cuda_hud_layers(HudLayerFrame *layers)
+{
+    if (!st.hud_on || !hud_frame_blendable()) {
+        return 0;
+    }
+    return hud_layers_hold(&st.hud, (uint32_t)st.width, (uint32_t)st.height, hud_layers_now_ns(), layers);
+}
+
+static GstBuffer *cuda_repeat_frame(bool *keep)
+{
+    HudCuda *h = &st.hud_cuda;
+    HudLayerFrame layers[HUD_SURFACE_LAYERS];
+    const bool fits = h->clean_valid && h->width == (uint32_t)st.width && h->height == (uint32_t)st.height;
+    const int n = fits ? cuda_hud_layers(layers) : 0;
+    GstBuffer *buf = NULL;
+    if (fits && !hud_cuda_same(h, layers, n) && st.cuda_pool
+        && gst_buffer_pool_acquire_buffer(st.cuda_pool, &buf, NULL) == GST_FLOW_OK
+        && !cuda_hud_compose(buf, false, layers, n, NULL)) {
+        gst_buffer_unref(buf);
+        buf = NULL;
+    }
+    hud_layers_release(&st.hud);
+    if (!buf) {
+        return gst_buffer_ref(st.last_buf);
+    }
+    hud_cuda_keep(h);
+    *keep = true;
+    return buf;
+}
+
 // Repeats rebuild from last_buf's saved clean tiles: a held frame never gets the HUD twice.
 static GstBuffer *repeat_frame(bool *keep)
 {
     *keep = false;
     if (!st.last_buf) {
         return NULL;
+    }
+    if (st.zerocopy) {
+        return cuda_repeat_frame(keep);
     }
     HudCompose *c = &st.hud_comp;
     const gsize size = gst_buffer_get_size(st.last_buf);
@@ -864,21 +1032,57 @@ static gpointer write_snapshot(gpointer data)
     return NULL;
 }
 
+static GstBuffer *cuda_download(GstBuffer *buf)
+{
+    GstVideoFrame vf;
+    if (!gst_video_frame_map(&vf, &st.cuda_info, buf, GST_MAP_READ | GST_MAP_CUDA)) {
+        return NULL;
+    }
+    const size_t row = (size_t)st.width * 4;
+    uint8_t *data = g_malloc(row * (size_t)st.height);
+    CUDA_MEMCPY2D c;
+    memset(&c, 0, sizeof(c));
+    c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    c.srcDevice = (CUdeviceptr)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0);
+    c.srcPitch = (size_t)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0);
+    c.dstMemoryType = CU_MEMORYTYPE_HOST;
+    c.dstHost = data;
+    c.dstPitch = row;
+    c.WidthInBytes = row;
+    c.Height = (size_t)st.height;
+    bool ok = gst_cuda_context_push(st.cuda_ctx);
+    if (ok) {
+        ok = CuMemcpy2D(&c) == CUDA_SUCCESS;
+        gst_cuda_context_pop(NULL);
+    }
+    gst_video_frame_unmap(&vf);
+    if (!ok) {
+        g_free(data);
+        return NULL;
+    }
+    return gst_buffer_new_wrapped(data, row * (size_t)st.height);
+}
+
 static void snapshot_frame(GstBuffer *out)
 {
     if (!st.snap_armed || st.width <= 0 || st.height <= 0) {
         return;
     }
-    if (gst_buffer_get_size(out) < (gsize)st.strides[0] * st.height) {
+    if (!st.zerocopy && gst_buffer_get_size(out) < (gsize)st.strides[0] * st.height) {
         return;
     }
     st.snap_armed = false;
+    GstBuffer *pixels = st.zerocopy ? cuda_download(out) : gst_buffer_ref(out);
+    if (!pixels) {
+        log_msg("WARN: snapshot: could not copy the frame off the GPU");
+        return;
+    }
     g_atomic_int_set(&st.snap_busy, 1);
     SnapshotJob *j = g_new0(SnapshotJob, 1);
-    j->buf = gst_buffer_ref(out);
+    j->buf = pixels;
     j->width = st.width;
     j->height = st.height;
-    j->stride = st.strides[0];
+    j->stride = st.zerocopy ? st.width * 4 : st.strides[0];
     j->rgbx = g_strcmp0(fourcc_to_gst(st.fourcc), "RGBx") == 0;
     j->path = g_strdup(st.snap_path);
     GThread *t = g_thread_try_new("vkcap-snapshot", write_snapshot, j, NULL);
@@ -935,12 +1139,36 @@ static bool push_one_frame(guint64 steps)
         // present, so this is a copy, just never through the CPU when imported.
         set_caps_if_needed();
         GstBuffer *buf = NULL;
-        if (!st.cuda_pool || gst_buffer_pool_acquire_buffer(st.cuda_pool, &buf, NULL) != GST_FLOW_OK)
-            return true;
-        if (!cuda_copy_frame(buf)) { gst_buffer_unref(buf); return true; }
-        if (st.last_buf) gst_buffer_unref(st.last_buf);
-        st.last_buf = gst_buffer_ref(buf);
-        out = buf;  // push (transfers ownership)
+        if (!st.cuda_pool || gst_buffer_pool_acquire_buffer(st.cuda_pool, &buf, NULL) != GST_FLOW_OK) {
+            return !hud_mode() || cuda_frame_failed();
+        }
+        if (hud_mode()) {
+            HudLayerFrame layers[HUD_SURFACE_LAYERS];
+            bool black = false;
+            const bool ok = cuda_hud_compose(buf, true, layers, cuda_hud_layers(layers), st.hold_black && st.last_buf ? &black : NULL);
+            hud_layers_release(&st.hud);
+            flush_frame_ack();
+            if (!ok) {
+                gst_buffer_unref(buf);
+                return cuda_frame_failed();
+            }
+            st.cuda_failed = 0;
+            if (black && st.black_held < st.fps * 3) {
+                st.black_held++;
+                gst_buffer_unref(buf);
+                out = repeat_frame(&keep);
+            } else {
+                st.black_held = 0;
+                hud_cuda_keep(&st.hud_cuda);
+                keep = true;
+                out = buf;
+            }
+        } else {
+            if (!cuda_copy_frame(buf)) { gst_buffer_unref(buf); return true; }
+            if (st.last_buf) gst_buffer_unref(st.last_buf);
+            st.last_buf = gst_buffer_ref(buf);
+            out = buf;  // push (transfers ownership)
+        }
     } else if (st.have_frame && st.map_ptr) {
         set_caps_if_needed();
 
@@ -1177,6 +1405,7 @@ static void forget_held_frame(void)
         gst_buffer_unref(st.last_buf);
         st.last_buf = NULL;
         hud_compose_forget(&st.hud_comp);
+        hud_cuda_forget(&st.hud_cuda);
     }
 }
 
@@ -1411,6 +1640,7 @@ static gboolean on_client_data(gint fd, GIOCondition cond, gpointer user)
             gst_buffer_unref(st.last_buf);
             st.last_buf = NULL;
             hud_compose_forget(&st.hud_comp);
+            hud_cuda_forget(&st.hud_cuda);
             log_msg("new frame size or format (%dx%d): the held frame is dropped", st.width, st.height);
         }
         if (st.hud_on) {
@@ -1584,6 +1814,16 @@ static gboolean on_sigint(gpointer user)
     return G_SOURCE_REMOVE;
 }
 
+// A network or sound error says nothing about the GPU path; one from the elements between does.
+static bool from_the_gpu_path(GstObject *src)
+{
+    if (!st.zerocopy || !GST_IS_ELEMENT(src)) {
+        return false;
+    }
+    return src == GST_OBJECT(st.appsrc)
+           || !(GST_OBJECT_FLAG_IS_SET(src, GST_ELEMENT_FLAG_SINK) || GST_OBJECT_FLAG_IS_SET(src, GST_ELEMENT_FLAG_SOURCE));
+}
+
 static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer user)
 {
     (void)bus; (void)user;
@@ -1601,6 +1841,9 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer user)
         gst_message_parse_error(m, &e, &dbg);
         log_msg("pipeline ERROR: %s | %s", e ? e->message : "?", dbg ? dbg : "");
         if (e) g_error_free(e); g_free(dbg);
+        if (from_the_gpu_path(GST_MESSAGE_SRC(m))) {
+            cuda_give_up("the pipeline failed with its frames on the GPU");
+        }
         g_main_loop_quit(st.loop);
         break;
     }
@@ -1664,6 +1907,7 @@ int main(int argc, char **argv)
     st.debug = getenv("VKCAP_DEBUG") && atoi(getenv("VKCAP_DEBUG")) != 0;
     // Zero-copy is opt-in (VKCAP_ZEROCOPY=1).
     { const char *z = getenv("VKCAP_ZEROCOPY"); st.zerocopy = z && atoi(z) != 0; }
+    { const char *p = getenv("VKCAP_ZEROCOPY_OFF_FILE"); st.cuda_off_path = (p && *p) ? p : NULL; }
     // Black-frame hold defaults ON (host-map/composite path only — needs pixel
     // access; the zero-copy clip path doesn't read pixels). VKCAP_BLACK_HOLD=0 off.
     { const char *z = getenv("VKCAP_BLACK_HOLD"); st.hold_black = !z || atoi(z) != 0; }
@@ -1678,7 +1922,7 @@ int main(int argc, char **argv)
     { const char *p = getenv("VKCAP_HUD_SURFACES"); st.hud_socket = (p && *p) ? p : NULL; }
     st.idle_fill = getenv("VKCAP_IDLE_FILL") && atoi(getenv("VKCAP_IDLE_FILL")) != 0;
     { const char *p = getenv("VKCAP_SNAPSHOT"); st.snap_path = (p && *p) ? p : NULL; }
-    if (st.idle_fill && (st.zerocopy || st.ready_path || st.start_path || st.timing_path || (st.frame_pts && !st.pace_skip))) {
+    if (st.idle_fill && (st.ready_path || st.start_path || st.timing_path || (st.frame_pts && !st.pace_skip))) {
         log_msg("WARN: VKCAP_IDLE_FILL is for live capture only: off for this clip");
         st.idle_fill = false;
     }
@@ -1695,6 +1939,15 @@ int main(int argc, char **argv)
         if (st.zerocopy && !cuda_init()) {
             log_msg("WARN: zero-copy unavailable — host-map copy");
             st.zerocopy = false;
+        }
+        if (st.zerocopy && (st.hud_socket || st.idle_fill)) {
+            const char *why = "";
+            if (!hud_cuda_init(&st.hud_cuda, st.cuda_ctx, &why)) {
+                log_msg("WARN: hud on the GPU: %s — the CPU blends it into a host-map copy", why);
+                st.zerocopy = false;
+            } else {
+                mark_crashes();
+            }
         }
         GError *err = NULL;
         // FATAL_ERRORS: a missing element must fail here so the shell falls back to
@@ -1738,11 +1991,11 @@ int main(int argc, char **argv)
         if (st.hud_socket) {
             const char *isa = "";
             hud_layers_init(&st.hud, log_msg);
+            st.hud.unmapping = hud_layer_unmapping;
             st.hud_comp.blend = hud_blend_row_best(&isa);
             st.hud_on = hud_layers_listen(&st.hud, st.hud_socket);
             if (st.hud_on) {
-                log_msg("hud layers: listening on %s (blend %s%s)", st.hud_socket, isa,
-                        st.zerocopy ? "; zero-copy frames are not blended" : "");
+                log_msg("hud layers: listening on %s (blend %s)", st.hud_socket, st.zerocopy ? "cuda" : isa);
             } else {
                 log_msg("WARN: hud layers: cannot listen on %s: %s — no HUD in this capture", st.hud_socket, strerror(errno));
             }
@@ -1821,7 +2074,7 @@ int main(int argc, char **argv)
             idle_fill_init(&st.idle, st.fps);
             st.idle_src = g_timeout_add(interval_ms, on_idle_fill, NULL);
         }
-        if (st.snap_path && !st.zerocopy) {
+        if (st.snap_path) {
             g_timeout_add(250, poll_snapshot, NULL);
         }
     } else {
@@ -1868,6 +2121,11 @@ int main(int argc, char **argv)
         hud_layers_close(&st.hud);
     }
     hud_compose_free(&st.hud_comp);
+    hud_cuda_free(&st.hud_cuda);
+    if (st.cuda_stage && gst_cuda_context_push(st.cuda_ctx)) {
+        CuMemFreeHost(st.cuda_stage);
+        gst_cuda_context_pop(NULL);
+    }
     if (st.layer_pidfd >= 0) {
         close(st.layer_pidfd);
     }
@@ -1877,6 +2135,7 @@ int main(int argc, char **argv)
     }
     if (st.cuda_pool) { gst_buffer_pool_set_active(st.cuda_pool, FALSE); gst_object_unref(st.cuda_pool); }
     if (st.cuda_ctx) gst_object_unref(st.cuda_ctx);
+    if (st.cuda_own_ctx) CuCtxDestroy(st.cuda_own_ctx);
     if (st.present_src) g_source_remove(st.present_src);
     if (st.present_efd >= 0) close(st.present_efd);
     if (st.ack_fd >= 0) close(st.ack_fd);
